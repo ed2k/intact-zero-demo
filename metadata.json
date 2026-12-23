@@ -1,0 +1,8 @@
+{
+  "name": "INTACT-Zero — JEPA & SADL Robotic Manipulation Demo",
+  "description": "Interactive browser-based 3D robotic manipulation demo showcasing INTACT-Zero search-free JEPA world models and Supply And Demand Loss (SADL) anti-collapse geometry on a dual-arm PiPER workstation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
