@@ -70,4 +70,5 @@ export interface SimConfig {
   showActionChunk: boolean;
   showGoalGhost: boolean;
   showCameraFrustum: boolean;
+  showCameraFeeds: boolean;
 }

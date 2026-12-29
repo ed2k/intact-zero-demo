@@ -72,6 +72,21 @@ export class WorkbenchScene {
   private readonly benchTopMesh: THREE.Mesh;
   private readonly gantryGroup: THREE.Group;
   private readonly frustumLines: THREE.LineSegments;
+  private readonly overheadCamera: THREE.PerspectiveCamera;
+
+  // Offscreen 3-camera sensor capture (zero extra WebGL contexts)
+  private readonly sensorWidth = 160;
+  private readonly sensorHeight = 100;
+  private readonly sensorTarget: THREE.WebGLRenderTarget;
+  private readonly sensorReadBuf: Uint8Array;
+  private readonly sensorImageData: ImageData;
+  private readonly sRgbLut: Uint8ClampedArray;
+  private sensorCtxs: {
+    overhead: CanvasRenderingContext2D | null;
+    leftWrist: CanvasRenderingContext2D | null;
+    rightWrist: CanvasRenderingContext2D | null;
+  } = { overhead: null, leftWrist: null, rightWrist: null };
+  private lastSensorCaptureMs = 0;
 
   // Dual PiPER Arms
   private readonly leftArm: PiperRobotArm;
@@ -238,10 +253,28 @@ export class WorkbenchScene {
 
     // Build Lab Floor, Optical Workbench & Overhead Stereo Gantry
     this.benchTopMesh = this.buildWorkbench();
-    const { gantry, frustum } = this.buildOverheadGantry();
+    const { gantry, frustum, overheadCam } = this.buildOverheadGantry();
     this.gantryGroup = gantry;
     this.frustumLines = frustum;
+    this.overheadCamera = overheadCam;
     this.scene.add(this.gantryGroup);
+
+    // Initialize shared offscreen render target & linear->sRGB LUT for the 3-camera input feeds
+    this.sensorTarget = new THREE.WebGLRenderTarget(this.sensorWidth, this.sensorHeight, {
+      minFilter: THREE.LinearFilter,
+      magFilter: THREE.LinearFilter,
+      type: THREE.UnsignedByteType,
+      depthBuffer: true,
+    });
+    this.sensorReadBuf = new Uint8Array(this.sensorWidth * this.sensorHeight * 4);
+    this.sensorImageData = new ImageData(this.sensorWidth, this.sensorHeight);
+    this.sRgbLut = new Uint8ClampedArray(256);
+    for (let i = 0; i < 256; i++) {
+      // Mild exposure boost + sRGB gamma curve so linear WebGLRenderTarget matches main view
+      const lin = Math.min(1, (i / 255) * 1.15);
+      const srgb = lin <= 0.0031308 ? lin * 12.92 : 1.055 * Math.pow(lin, 1 / 2.4) - 0.055;
+      this.sRgbLut[i] = Math.round(Math.max(0, Math.min(1, srgb)) * 255);
+    }
 
     // Build Dual AgileX PiPER Robotic Arms
     this.leftArm = new PiperRobotArm(this.mats, this.mats.accentCobalt);
@@ -415,7 +448,11 @@ export class WorkbenchScene {
     return benchTop;
   }
 
-  private buildOverheadGantry(): { gantry: THREE.Group; frustum: THREE.LineSegments } {
+  private buildOverheadGantry(): {
+    gantry: THREE.Group;
+    frustum: THREE.LineSegments;
+    overheadCam: THREE.PerspectiveCamera;
+  } {
     const gantry = new THREE.Group();
     const postH = 0.68;
     const postZ = -0.34;
@@ -498,7 +535,14 @@ export class WorkbenchScene {
     const frustum = new THREE.LineSegments(frustumGeo, frustumMat);
     gantry.add(frustum);
 
-    return { gantry, frustum };
+    // Real overhead RGB-D camera positioned at the gantry stereo bar center lens
+    const overheadCam = new THREE.PerspectiveCamera(50, 160 / 100, 0.05, 5.0);
+    overheadCam.position.set(camPos.x, camPos.y - 0.02, camPos.z);
+    overheadCam.up.set(0, 0, -1);
+    overheadCam.lookAt(0, 0.0, 0.11);
+    gantry.add(overheadCam);
+
+    return { gantry, frustum, overheadCam };
   }
 
   private buildGoalPadAndGhost(): THREE.Mesh {
@@ -763,6 +807,109 @@ export class WorkbenchScene {
     }
     this.goalGhostMesh.visible = next.showGoalGhost;
     this.frustumLines.visible = next.showCameraFrustum;
+    this.leftArm.wristFrustum.visible = next.showCameraFrustum;
+    this.rightArm.wristFrustum.visible = next.showCameraFrustum;
+  }
+
+  public setSensorCanvases(
+    overhead: HTMLCanvasElement | null,
+    leftWrist: HTMLCanvasElement | null,
+    rightWrist: HTMLCanvasElement | null
+  ): void {
+    this.sensorCtxs = {
+      overhead: overhead ? overhead.getContext('2d') : null,
+      leftWrist: leftWrist ? leftWrist.getContext('2d') : null,
+      rightWrist: rightWrist ? rightWrist.getContext('2d') : null,
+    };
+  }
+
+  private captureSensorFeed(
+    camera: THREE.PerspectiveCamera,
+    ctx: CanvasRenderingContext2D | null
+  ): void {
+    if (!ctx) return;
+    const prevTarget = this.renderer.getRenderTarget();
+    this.renderer.setRenderTarget(this.sensorTarget);
+    this.renderer.clear();
+    this.renderer.render(this.scene, camera);
+    this.renderer.readRenderTargetPixels(
+      this.sensorTarget,
+      0,
+      0,
+      this.sensorWidth,
+      this.sensorHeight,
+      this.sensorReadBuf
+    );
+    this.renderer.setRenderTarget(prevTarget);
+
+    // Flip Y and apply linear -> sRGB LUT into reusable ImageData buffer
+    const w = this.sensorWidth;
+    const h = this.sensorHeight;
+    const src = this.sensorReadBuf;
+    const dst = this.sensorImageData.data;
+    const lut = this.sRgbLut;
+
+    for (let y = 0; y < h; y++) {
+      const srcRow = (h - 1 - y) * w * 4;
+      const dstRow = y * w * 4;
+      for (let x = 0; x < w * 4; x += 4) {
+        dst[dstRow + x] = lut[src[srcRow + x]];
+        dst[dstRow + x + 1] = lut[src[srcRow + x + 1]];
+        dst[dstRow + x + 2] = lut[src[srcRow + x + 2]];
+        dst[dstRow + x + 3] = 255;
+      }
+    }
+    ctx.putImageData(this.sensorImageData, 0, 0);
+  }
+
+  private renderAllSensorFeeds(nowMs: number): void {
+    if (!this.config.showCameraFeeds || this.contextLost) return;
+    const hasAny =
+      this.sensorCtxs.overhead || this.sensorCtxs.leftWrist || this.sensorCtxs.rightWrist;
+    if (!hasAny) return;
+
+    // Throttle to ~15 Hz on GPU so main viewport stays silky-smooth
+    const minInterval = this.isSoftwareGl ? 60 : 66;
+    if (nowMs - this.lastSensorCaptureMs < minInterval) return;
+    this.lastSensorCaptureMs = nowMs;
+
+    // Temporarily hide debug overlays so the 3 cameras capture raw RGB observations
+    const prevActionVis = this.actionLine.visible;
+    const prevFrustumVis = this.frustumLines.visible;
+    const prevGhostVis = this.goalGhostMesh.visible;
+    const prevLeftFrust = this.leftArm.wristFrustum.visible;
+    const prevRightFrust = this.rightArm.wristFrustum.visible;
+
+    this.actionLine.visible = false;
+    this.frustumLines.visible = false;
+    this.goalGhostMesh.visible = false;
+    this.leftArm.wristFrustum.visible = false;
+    this.rightArm.wristFrustum.visible = false;
+    const prevDotVis = this.actionDotMeshes.map((d) => d.visible);
+    for (const d of this.actionDotMeshes) d.visible = false;
+    const prevCemVis = this.cemLines.map((l) => l.visible);
+    for (const l of this.cemLines) l.visible = false;
+
+    this.leftArm.root.updateMatrixWorld(true);
+    this.rightArm.root.updateMatrixWorld(true);
+    this.gantryGroup.updateMatrixWorld(true);
+
+    this.captureSensorFeed(this.overheadCamera, this.sensorCtxs.overhead);
+    this.captureSensorFeed(this.leftArm.wristCamera, this.sensorCtxs.leftWrist);
+    this.captureSensorFeed(this.rightArm.wristCamera, this.sensorCtxs.rightWrist);
+
+    // Restore visual overlays for main 3D viewport
+    this.actionLine.visible = prevActionVis;
+    this.frustumLines.visible = prevFrustumVis;
+    this.goalGhostMesh.visible = prevGhostVis;
+    this.leftArm.wristFrustum.visible = prevLeftFrust;
+    this.rightArm.wristFrustum.visible = prevRightFrust;
+    for (let i = 0; i < this.actionDotMeshes.length; i++) {
+      this.actionDotMeshes[i].visible = prevDotVis[i];
+    }
+    for (let i = 0; i < this.cemLines.length; i++) {
+      this.cemLines[i].visible = prevCemVis[i];
+    }
   }
 
   private applyDomainAppearance(mode: 'sim' | 'real-zero-shot'): void {
@@ -929,8 +1076,9 @@ export class WorkbenchScene {
     const dt = this.config.paused ? 0 : rawDt * this.config.simSpeed;
     this.stepSimulation(dt, now);
 
-    // 3. Render frame
+    // 3. Capture 3-camera RGB policy inputs & render main viewport
     if (!this.contextLost) {
+      this.renderAllSensorFeeds(now);
       this.renderer.render(this.scene, this.camera);
     }
 
@@ -1522,6 +1670,7 @@ export class WorkbenchScene {
     this.leftArm.dispose();
     this.rightArm.dispose();
     this.mats.dispose();
+    this.sensorTarget.dispose();
     for (const g of this.extraGeometries) g.dispose();
     for (const m of this.extraMaterials) m.dispose();
     if (this.envTex) this.envTex.dispose();

@@ -26,10 +26,13 @@ export class PiperRobotArm {
   private readonly j4Group: THREE.Group;
   private readonly j5Group: THREE.Group;
   private readonly j6Group: THREE.Group;
+  public readonly wristCamera: THREE.PerspectiveCamera;
+  public readonly wristFrustum: THREE.LineSegments;
   private readonly leftFinger: THREE.Group;
   private readonly rightFinger: THREE.Group;
   private readonly tipAnchor: THREE.Object3D;
   private readonly geometries: THREE.BufferGeometry[] = [];
+  private readonly localMaterials: THREE.Material[] = [];
 
   constructor(mats: LabMaterialSet, accentOverride?: THREE.Material) {
     this.root = new THREE.Group();
@@ -249,6 +252,41 @@ export class PiperRobotArm {
     lensR.position.set(0.009, 0.039, 0.024);
     this.j6Group.add(lensL, lensR);
 
+    // Real eye-in-hand PerspectiveCamera mounted on the wrist camera pod
+    this.wristCamera = new THREE.PerspectiveCamera(64, 160 / 100, 0.014, 4.0);
+    this.wristCamera.position.set(0, 0.044, 0.038);
+    this.wristCamera.up.set(0, 0, 1);
+    this.wristCamera.lookAt(0, 0.24, -0.006);
+    this.j6Group.add(this.wristCamera);
+
+    // Subtle eye-in-hand FOV frustum indicator sweeping with the wrist
+    const fOrigin = new THREE.Vector3(0, 0.044, 0.034);
+    const fDist = 0.14;
+    const fW = 0.072;
+    const fH = 0.046;
+    const fC = [
+      new THREE.Vector3(-fW, 0.044 + fDist, 0.02 - fH),
+      new THREE.Vector3(fW, 0.044 + fDist, 0.02 - fH),
+      new THREE.Vector3(fW, 0.044 + fDist, 0.02 + fH),
+      new THREE.Vector3(-fW, 0.044 + fDist, 0.02 + fH),
+    ];
+    const fVerts: number[] = [];
+    for (let i = 0; i < 4; i++) {
+      fVerts.push(fOrigin.x, fOrigin.y, fOrigin.z, fC[i].x, fC[i].y, fC[i].z);
+      const next = fC[(i + 1) % 4];
+      fVerts.push(fC[i].x, fC[i].y, fC[i].z, next.x, next.y, next.z);
+    }
+    const wfGeo = reg(new THREE.BufferGeometry());
+    wfGeo.setAttribute('position', new THREE.Float32BufferAttribute(fVerts, 3));
+    const wfMat = new THREE.LineBasicMaterial({
+      color: 0x38bdf8,
+      transparent: true,
+      opacity: 0.22,
+    });
+    this.localMaterials.push(wfMat);
+    this.wristFrustum = new THREE.LineSegments(wfGeo, wfMat);
+    this.j6Group.add(this.wristFrustum);
+
     // Gripper linear actuator rail body
     const gripperBase = castRec(
       new THREE.Mesh(reg(new THREE.BoxGeometry(0.072, 0.024, 0.028)), mats.anodizedDark)
@@ -323,5 +361,6 @@ export class PiperRobotArm {
 
   public dispose(): void {
     for (const g of this.geometries) g.dispose();
+    for (const m of this.localMaterials) m.dispose();
   }
 }

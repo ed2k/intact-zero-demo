@@ -459,7 +459,20 @@ export function ControlDock({
                         : 'bg-[#141a24] border-slate-800 text-slate-400 hover:text-slate-200'
                     }`}
                   >
-                    RGB-D Frustum
+                    Camera Frustums
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onUpdateConfig({ showCameraFeeds: !config.showCameraFeeds })
+                    }
+                    className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap shrink-0 ${
+                      config.showCameraFeeds
+                        ? 'bg-blue-600/20 border-blue-500 text-blue-100'
+                        : 'bg-[#141a24] border-slate-800 text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    3-Camera Feeds
                   </button>
                 </div>
               </div>
